@@ -1,0 +1,743 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Laravel 68 Challenges CLI Tool
+ *
+ * Lives outside workspace/ so it always works even when learner code breaks Laravel.
+ */
+
+final class ChallengeCli
+{
+    private string $root;
+    private string $baseDir;
+    private string $workspaceDir;
+    private string $challengesDir;
+    private string $solutionsDir;
+    private string $progressFile;
+
+    /** @var string[] */
+    private const PRESERVED_ENTRIES = ['vendor', '.env', 'node_modules'];
+
+    /** @var string[] */
+    private const EXCLUDED_SOLUTION_ENTRIES = [
+        'vendor',
+        '.env',
+        'node_modules',
+        '.git',
+        'storage',
+        'bootstrap/cache',
+    ];
+
+    public function __construct(?string $root = null)
+    {
+        $this->root = rtrim($root ?? getenv('CHALLENGE_ROOT') ?: __DIR__, DIRECTORY_SEPARATOR . '/');
+        $this->baseDir = $this->root . DIRECTORY_SEPARATOR . 'base';
+        $this->workspaceDir = $this->root . DIRECTORY_SEPARATOR . 'workspace';
+        $this->challengesDir = $this->root . DIRECTORY_SEPARATOR . 'challenges';
+        $this->solutionsDir = $this->root . DIRECTORY_SEPARATOR . 'solutions';
+        $this->progressFile = $this->root . DIRECTORY_SEPARATOR . 'progress.json';
+    }
+
+    /**
+     * @param string[] $argv
+     */
+    public function run(array $argv): int
+    {
+        $command = $argv[1] ?? 'help';
+        $args = array_slice($argv, 2);
+
+        try {
+            return match ($command) {
+                'start' => $this->cmdStart($args),
+                'test' => $this->cmdTest($args),
+                'next' => $this->cmdNext($args),
+                'reset' => $this->cmdReset($args),
+                'status' => $this->cmdStatus(),
+                'list' => $this->cmdList(),
+                'help', '--help', '-h' => $this->cmdHelp(),
+                default => $this->fail("Unknown command: '{$command}'. Run './challenge help' for usage."),
+            };
+        } catch (Throwable $e) {
+            return $this->fail($e->getMessage());
+        }
+    }
+
+    private function cmdHelp(): int
+    {
+        $this->out(<<<TXT
+Laravel 68 Challenges CLI
+
+Usage:
+  ./challenge start <id>    Load challenge <id> (e.g. 1.1) into workspace/
+  ./challenge test          Run the current challenge tests
+  ./challenge next          Run tests; if passing, save solution, clean workspace, and load next challenge
+  ./challenge reset         Restart the current challenge (requires confirmation)
+  ./challenge status        Show current challenge and completion progress
+  ./challenge list          List all available challenges
+  ./challenge help          Show this help message
+
+TXT);
+        return 0;
+    }
+
+    /**
+     * @param string[] $args
+     */
+    private function cmdStart(array $args): int
+    {
+        $id = $args[0] ?? null;
+        if ($id === null || $id === '') {
+            return $this->fail("Please specify a challenge ID. Example: ./challenge start 1.1");
+        }
+
+        $challenges = $this->getOrderedChallenges();
+        if (!in_array($id, $challenges, true)) {
+            return $this->fail("Unknown challenge '{$id}'. Run './challenge list' to see available challenges.");
+        }
+
+        $progress = $this->readProgress();
+        $current = $progress['current'] ?? null;
+
+        // If starting another challenge while one is unfinished, save it first and ask for confirmation.
+        if ($current !== null && $current !== $id && !in_array($current, $progress['completed'] ?? [], true)) {
+            $this->out("Challenge {$current} is currently in progress and unfinished.");
+            if (!$this->confirm("Save current work for {$current} and switch to {$id}?")) {
+                $this->out("Cancelled. Workspace was not modified.");
+                return 0;
+            }
+
+            $this->out("Saving unfinished work for {$current} to solutions/{$current}...");
+            $this->saveSolution($current);
+        } elseif ($current === $id) {
+            $this->out("Challenge {$id} is already active.");
+            if (!$this->confirm("Reload challenge {$id}? Unsaved workspace changes will be overwritten.")) {
+                $this->out("Cancelled. Workspace was not modified.");
+                return 0;
+            }
+        }
+
+        $this->prepareWorkspaceForChallenge($id);
+
+        $progress['current'] = $id;
+        $this->writeProgress($progress);
+
+        $this->out("Loaded challenge {$id} into workspace/.");
+        $this->out("Read workspace/CHALLENGE.md (or challenges/{$id}/README.md) and run './challenge test' when ready.");
+        return 0;
+    }
+
+    /**
+     * @param string[] $args
+     */
+    private function cmdTest(array $args): int
+    {
+        $progress = $this->readProgress();
+        $current = $progress['current'] ?? null;
+
+        if ($current === null) {
+            return $this->fail("No active challenge. Start one with './challenge start 1.1'.");
+        }
+
+        if (!is_dir($this->workspaceDir)) {
+            return $this->fail("workspace/ directory does not exist. Run './challenge start {$current}' first.");
+        }
+
+        $this->out("Running tests for challenge {$current}...");
+        return $this->runWorkspaceTests($args);
+    }
+
+    /**
+     * @param string[] $args
+     */
+    private function cmdNext(array $args): int
+    {
+        $progress = $this->readProgress();
+        $current = $progress['current'] ?? null;
+
+        if ($current === null) {
+            return $this->fail("No active challenge. Start one with './challenge start 1.1'.");
+        }
+
+        $this->out("Running tests for challenge {$current}...");
+        $exitCode = $this->runWorkspaceTests($args);
+        if ($exitCode !== 0) {
+            $this->err("Tests failed for challenge {$current}. Fix the failing tests before moving on.");
+            return $exitCode;
+        }
+
+        $this->out("Tests passed! Saving solution for {$current}...");
+        // Safety Rule: Never clean the workspace before the solution is saved successfully.
+        $this->saveSolution($current);
+
+        $completed = $progress['completed'] ?? [];
+        if (!in_array($current, $completed, true)) {
+            $completed[] = $current;
+        }
+        $progress['completed'] = $completed;
+
+        $challenges = $this->getOrderedChallenges();
+        $currentIndex = array_search($current, $challenges, true);
+        $nextId = ($currentIndex !== false && isset($challenges[$currentIndex + 1]))
+            ? $challenges[$currentIndex + 1]
+            : null;
+
+        if ($nextId === null) {
+            $progress['current'] = null;
+            $this->writeProgress($progress);
+
+            $this->out("Restoring workspace to base state...");
+            $this->restoreWorkspaceFromBase();
+            $this->runMigrateFresh();
+
+            $this->out("");
+            $this->out("============================================================");
+            $this->out("Congratulations! You have completed all " . count($challenges) . " challenges!");
+            $this->out("All solutions have been saved in solutions/.");
+            $this->out("============================================================");
+            return 0;
+        }
+
+        $this->out("Restoring workspace and loading next challenge {$nextId}...");
+        $this->prepareWorkspaceForChallenge($nextId);
+
+        $progress['current'] = $nextId;
+        $this->writeProgress($progress);
+
+        $this->out("Challenge {$current} completed and saved to solutions/{$current}/.");
+        $this->out("Now working on challenge {$nextId}. Read workspace/CHALLENGE.md to begin.");
+        return 0;
+    }
+
+    /**
+     * @param string[] $args
+     */
+    private function cmdReset(array $args): int
+    {
+        $progress = $this->readProgress();
+        $current = $progress['current'] ?? null;
+
+        if ($current === null) {
+            return $this->fail("No active challenge to reset. Start one with './challenge start 1.1'.");
+        }
+
+        if (!$this->confirm("Reset challenge {$current}? All your current changes in workspace/ will be lost.")) {
+            $this->out("Reset cancelled. No changes were made.");
+            return 0;
+        }
+
+        $this->prepareWorkspaceForChallenge($current);
+        $this->out("Challenge {$current} has been reset to its starter state.");
+        return 0;
+    }
+
+    private function cmdStatus(): int
+    {
+        $progress = $this->readProgress();
+        $challenges = $this->getOrderedChallenges();
+        $current = $progress['current'] ?? null;
+        $completed = $progress['completed'] ?? [];
+
+        $this->out("Current challenge: " . ($current ?? 'none'));
+        $this->out("Completed: " . count($completed) . " / " . count($challenges));
+        if ($completed !== []) {
+            $this->out("Completed IDs: " . implode(', ', $completed));
+        }
+        return 0;
+    }
+
+    private function cmdList(): int
+    {
+        $progress = $this->readProgress();
+        $current = $progress['current'] ?? null;
+        $completed = $progress['completed'] ?? [];
+
+        foreach ($this->getOrderedChallenges() as $id) {
+            $marker = ' ';
+            if ($id === $current) {
+                $marker = '>';
+            } elseif (in_array($id, $completed, true)) {
+                $marker = 'x';
+            }
+
+            $title = $this->extractChallengeTitle($id);
+            $this->out(sprintf("[%s] %-5s %s", $marker, $id, $title));
+        }
+
+        return 0;
+    }
+
+    private function extractChallengeTitle(string $id): string
+    {
+        $readme = $this->challengesDir . DIRECTORY_SEPARATOR . $id . DIRECTORY_SEPARATOR . 'README.md';
+        if (!is_file($readme)) {
+            return '';
+        }
+
+        $fh = fopen($readme, 'r');
+        if ($fh === false) {
+            return '';
+        }
+        $firstLine = fgets($fh);
+        fclose($fh);
+
+        return $firstLine !== false ? trim(ltrim($firstLine, "# \t")) : '';
+    }
+
+    /**
+     * @return string[]
+     */
+    private function getOrderedChallenges(): array
+    {
+        if (!is_dir($this->challengesDir)) {
+            return [];
+        }
+
+        $entries = scandir($this->challengesDir);
+        if ($entries === false) {
+            return [];
+        }
+
+        $ids = [];
+        foreach ($entries as $entry) {
+            if ($entry === '.' || $entry === '..') {
+                continue;
+            }
+            if (is_dir($this->challengesDir . DIRECTORY_SEPARATOR . $entry) && preg_match('/^\d+\.\d+$/', $entry)) {
+                $ids[] = $entry;
+            }
+        }
+
+        usort($ids, static function (string $a, string $b): int {
+            [$am, $ac] = array_map('intval', explode('.', $a));
+            [$bm, $bc] = array_map('intval', explode('.', $b));
+            return ($am <=> $bm) ?: ($ac <=> $bc);
+        });
+
+        return $ids;
+    }
+
+    private function prepareWorkspaceForChallenge(string $id): void
+    {
+        $this->restoreWorkspaceFromBase();
+        $this->loadChallengeFiles($id);
+        $this->runMigrateFresh();
+    }
+
+    /**
+     * Safety Rule: Restore workspace to the exact base state instead of deleting a list of files.
+     * Keep vendor and .env (and node_modules) only.
+     */
+    private function restoreWorkspaceFromBase(): void
+    {
+        if (!is_dir($this->baseDir)) {
+            throw new RuntimeException("base/ directory not found at {$this->baseDir}.");
+        }
+
+        $workspaceExisted = is_dir($this->workspaceDir);
+        if (!$workspaceExisted) {
+            $this->ensureDir($this->workspaceDir);
+        }
+
+        // Remove every top-level entry in workspace except preserved ones
+        $existing = scandir($this->workspaceDir);
+        if ($existing === false) {
+            throw new RuntimeException("Unable to read workspace/ directory.");
+        }
+
+        foreach ($existing as $entry) {
+            if ($entry === '.' || $entry === '..') {
+                continue;
+            }
+            if (in_array($entry, self::PRESERVED_ENTRIES, true)) {
+                continue;
+            }
+            $this->deletePath($this->workspaceDir . DIRECTORY_SEPARATOR . $entry);
+        }
+
+        // Copy everything from base/ into workspace/ (skipping preserved entries if already present)
+        $baseEntries = scandir($this->baseDir);
+        if ($baseEntries === false) {
+            throw new RuntimeException("Unable to read base/ directory.");
+        }
+
+        foreach ($baseEntries as $entry) {
+            if ($entry === '.' || $entry === '..') {
+                continue;
+            }
+
+            $src = $this->baseDir . DIRECTORY_SEPARATOR . $entry;
+            $dst = $this->workspaceDir . DIRECTORY_SEPARATOR . $entry;
+
+            if (in_array($entry, self::PRESERVED_ENTRIES, true) && file_exists($dst)) {
+                continue;
+            }
+
+            $this->copyPath($src, $dst);
+        }
+
+        // Ensure .env exists if base only had .env.example
+        $envPath = $this->workspaceDir . DIRECTORY_SEPARATOR . '.env';
+        $envExamplePath = $this->workspaceDir . DIRECTORY_SEPARATOR . '.env.example';
+        if (!is_file($envPath) && is_file($envExamplePath)) {
+            $this->copyFileStrict($envExamplePath, $envPath);
+        }
+
+        // Ensure SQLite file exists if using sqlite
+        $sqlitePath = $this->workspaceDir . DIRECTORY_SEPARATOR . 'database' . DIRECTORY_SEPARATOR . 'database.sqlite';
+        if (is_dir(dirname($sqlitePath)) && !is_file($sqlitePath)) {
+            @touch($sqlitePath);
+        }
+
+        // Ensure writable storage directories exist
+        foreach ([
+            'storage/framework/cache/data',
+            'storage/framework/sessions',
+            'storage/framework/views',
+            'storage/logs',
+            'bootstrap/cache',
+        ] as $relDir) {
+            $this->ensureDir($this->workspaceDir . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $relDir));
+        }
+    }
+
+    private function loadChallengeFiles(string $id): void
+    {
+        $challengeDir = $this->challengesDir . DIRECTORY_SEPARATOR . $id;
+        $starterDir = $challengeDir . DIRECTORY_SEPARATOR . 'starter';
+        $testsDir = $challengeDir . DIRECTORY_SEPARATOR . 'tests';
+        $readmeFile = $challengeDir . DIRECTORY_SEPARATOR . 'README.md';
+
+        if (is_dir($starterDir)) {
+            $this->copyDirectoryContents($starterDir, $this->workspaceDir);
+        }
+
+        if (is_dir($testsDir)) {
+            $targetTests = $this->workspaceDir . DIRECTORY_SEPARATOR . 'tests';
+            $this->ensureDir($targetTests);
+            $this->copyDirectoryContents($testsDir, $targetTests);
+        }
+
+        if (is_file($readmeFile)) {
+            $this->copyFileStrict(
+                $readmeFile,
+                $this->workspaceDir . DIRECTORY_SEPARATOR . 'CHALLENGE.md'
+            );
+        }
+    }
+
+    /**
+     * Save all files in workspace/ that differ from base/ or were added by the learner/challenge.
+     * Throws on any I/O failure so the caller never cleans workspace/ after a failed save.
+     */
+    private function saveSolution(string $id): void
+    {
+        if (!is_dir($this->workspaceDir)) {
+            throw new RuntimeException("Cannot save solution: workspace/ directory does not exist.");
+        }
+
+        // Check solutions root is usable
+        if (file_exists($this->solutionsDir) && !is_dir($this->solutionsDir)) {
+            throw new RuntimeException("Cannot save solution: {$this->solutionsDir} is not a directory.");
+        }
+        $this->ensureDir($this->solutionsDir);
+
+        $targetDir = $this->solutionsDir . DIRECTORY_SEPARATOR . $id;
+        $stagingDir = $this->solutionsDir . DIRECTORY_SEPARATOR . '.staging_' . $id . '_' . uniqid('', true);
+
+        try {
+            $this->ensureDir($stagingDir);
+            $this->copyChangedFiles($this->workspaceDir, $this->baseDir, $stagingDir, '');
+
+            // Write metadata file
+            $meta = json_encode([
+                'challenge' => $id,
+                'saved_at' => gmdate('c'),
+            ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+
+            if (@file_put_contents($stagingDir . DIRECTORY_SEPARATOR . '.solution-meta.json', $meta) === false) {
+                throw new RuntimeException("Failed to write solution metadata to {$stagingDir}.");
+            }
+
+            if (file_exists($targetDir)) {
+                $this->deletePath($targetDir);
+            }
+
+            if (!@rename($stagingDir, $targetDir)) {
+                // Fallback for cross-device / Windows lock edge cases
+                $this->copyPath($stagingDir, $targetDir);
+                $this->deletePath($stagingDir);
+            }
+        } catch (Throwable $e) {
+            if (is_dir($stagingDir)) {
+                try {
+                    $this->deletePath($stagingDir);
+                } catch (Throwable) {
+                    // Best-effort cleanup of staging dir only
+                }
+            }
+            throw new RuntimeException("Failed to save solution for challenge {$id}: " . $e->getMessage(), 0, $e);
+        }
+    }
+
+    private function copyChangedFiles(string $workspaceRoot, string $baseRoot, string $destRoot, string $relPath): void
+    {
+        $currentDir = $relPath === '' ? $workspaceRoot : $workspaceRoot . DIRECTORY_SEPARATOR . $relPath;
+        $entries = @scandir($currentDir);
+        if ($entries === false) {
+            throw new RuntimeException("Failed to read directory {$currentDir}.");
+        }
+
+        foreach ($entries as $entry) {
+            if ($entry === '.' || $entry === '..') {
+                continue;
+            }
+
+            $childRel = $relPath === '' ? $entry : $relPath . '/' . $entry;
+            if ($this->isExcludedFromSolution($childRel)) {
+                continue;
+            }
+
+            $wsPath = $currentDir . DIRECTORY_SEPARATOR . $entry;
+            $basePath = $baseRoot . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $childRel);
+            $dstPath = $destRoot . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $childRel);
+
+            if (is_dir($wsPath) && !is_link($wsPath)) {
+                $this->copyChangedFiles($workspaceRoot, $baseRoot, $destRoot, $childRel);
+            } elseif (is_file($wsPath)) {
+                $isChanged = !is_file($basePath) || hash_file('sha256', $wsPath) !== hash_file('sha256', $basePath);
+                if ($isChanged) {
+                    $this->ensureDir(dirname($dstPath));
+                    $this->copyFileStrict($wsPath, $dstPath);
+                }
+            }
+        }
+    }
+
+    private function isExcludedFromSolution(string $relPath): bool
+    {
+        $normalized = str_replace('\\', '/', $relPath);
+        if ($normalized === 'database/database.sqlite' || $normalized === 'CHALLENGE.md') {
+            return true;
+        }
+        foreach (self::EXCLUDED_SOLUTION_ENTRIES as $excluded) {
+            if ($normalized === $excluded || str_starts_with($normalized, $excluded . '/')) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @param string[] $extraArgs
+     */
+    private function runWorkspaceTests(array $extraArgs = []): int
+    {
+        $customTestCmd = getenv('CHALLENGE_TEST_COMMAND');
+        if ($customTestCmd !== false && $customTestCmd !== '') {
+            return $this->execInWorkspace($customTestCmd);
+        }
+
+        $php = escapeshellarg(PHP_BINARY);
+        $artisan = escapeshellarg($this->workspaceDir . DIRECTORY_SEPARATOR . 'artisan');
+        $escapedArgs = array_map('escapeshellarg', $extraArgs);
+        $cmd = trim("{$php} {$artisan} test " . implode(' ', $escapedArgs));
+
+        return $this->execInWorkspace($cmd);
+    }
+
+    private function runMigrateFresh(): void
+    {
+        if (getenv('CHALLENGE_SKIP_MIGRATE') === '1') {
+            return;
+        }
+
+        $artisan = $this->workspaceDir . DIRECTORY_SEPARATOR . 'artisan';
+        if (!is_file($artisan)) {
+            return;
+        }
+
+        $php = escapeshellarg(PHP_BINARY);
+        $artisanArg = escapeshellarg($artisan);
+        $cmd = "{$php} {$artisanArg} migrate:fresh --force --no-interaction";
+
+        $exit = $this->execInWorkspace($cmd, quiet: true);
+        if ($exit !== 0) {
+            $this->err("Warning: 'php artisan migrate:fresh' exited with code {$exit}. Check your database connection in workspace/.env.");
+        }
+    }
+
+    private function execInWorkspace(string $command, bool $quiet = false): int
+    {
+        $descriptors = $quiet
+            ? [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']]
+            : [0 => STDIN, 1 => STDOUT, 2 => STDERR];
+
+        $process = proc_open($command, $descriptors, $pipes, $this->workspaceDir);
+        if (!is_resource($process)) {
+            throw new RuntimeException("Failed to execute command: {$command}");
+        }
+
+        if ($quiet) {
+            fclose($pipes[0]);
+            stream_get_contents($pipes[1]);
+            fclose($pipes[1]);
+            stream_get_contents($pipes[2]);
+            fclose($pipes[2]);
+        }
+
+        return proc_close($process);
+    }
+
+    /**
+     * @return array{current: ?string, completed: string[]}
+     */
+    private function readProgress(): array
+    {
+        if (!is_file($this->progressFile)) {
+            return ['current' => null, 'completed' => []];
+        }
+
+        $raw = file_get_contents($this->progressFile);
+        if ($raw === false || trim($raw) === '') {
+            return ['current' => null, 'completed' => []];
+        }
+
+        $data = json_decode($raw, true);
+        if (!is_array($data)) {
+            throw new RuntimeException("progress.json is corrupted.");
+        }
+
+        return [
+            'current' => isset($data['current']) && is_string($data['current']) ? $data['current'] : null,
+            'completed' => isset($data['completed']) && is_array($data['completed']) ? array_values($data['completed']) : [],
+        ];
+    }
+
+    /**
+     * @param array{current: ?string, completed: string[]} $progress
+     */
+    private function writeProgress(array $progress): void
+    {
+        $json = json_encode($progress, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
+        if (@file_put_contents($this->progressFile, $json) === false) {
+            throw new RuntimeException("Failed to write progress.json.");
+        }
+    }
+
+    private function confirm(string $question): bool
+    {
+        $this->out($question . ' [y/N]: ', false);
+        $answer = fgets(STDIN);
+        if ($answer === false) {
+            return false;
+        }
+        $normalized = strtolower(trim($answer));
+        return in_array($normalized, ['y', 'yes'], true);
+    }
+
+    private function ensureDir(string $dir): void
+    {
+        if (is_dir($dir)) {
+            return;
+        }
+        if (file_exists($dir)) {
+            throw new RuntimeException("Path exists and is not a directory: {$dir}");
+        }
+        if (!@mkdir($dir, 0777, true) && !is_dir($dir)) {
+            throw new RuntimeException("Unable to create directory: {$dir}");
+        }
+    }
+
+    private function copyDirectoryContents(string $srcDir, string $dstDir): void
+    {
+        $entries = @scandir($srcDir);
+        if ($entries === false) {
+            throw new RuntimeException("Unable to read directory: {$srcDir}");
+        }
+
+        foreach ($entries as $entry) {
+            if ($entry === '.' || $entry === '..') {
+                continue;
+            }
+            $this->copyPath(
+                $srcDir . DIRECTORY_SEPARATOR . $entry,
+                $dstDir . DIRECTORY_SEPARATOR . $entry
+            );
+        }
+    }
+
+    private function copyPath(string $src, string $dst): void
+    {
+        if (is_dir($src) && !is_link($src)) {
+            $this->ensureDir($dst);
+            $this->copyDirectoryContents($src, $dst);
+            return;
+        }
+
+        $this->ensureDir(dirname($dst));
+        $this->copyFileStrict($src, $dst);
+    }
+
+    private function copyFileStrict(string $src, string $dst): void
+    {
+        if (!@copy($src, $dst)) {
+            throw new RuntimeException("Failed to copy '{$src}' to '{$dst}'.");
+        }
+    }
+
+    private function deletePath(string $path): void
+    {
+        if (!file_exists($path) && !is_link($path)) {
+            return;
+        }
+
+        if (is_file($path) || is_link($path)) {
+            if (!@unlink($path)) {
+                @chmod($path, 0666);
+                if (!@unlink($path)) {
+                    throw new RuntimeException("Failed to delete file: {$path}");
+                }
+            }
+            return;
+        }
+
+        $entries = @scandir($path);
+        if ($entries !== false) {
+            foreach ($entries as $entry) {
+                if ($entry === '.' || $entry === '..') {
+                    continue;
+                }
+                $this->deletePath($path . DIRECTORY_SEPARATOR . $entry);
+            }
+        }
+
+        if (!@rmdir($path)) {
+            @chmod($path, 0777);
+            if (!@rmdir($path)) {
+                throw new RuntimeException("Failed to delete directory: {$path}");
+            }
+        }
+    }
+
+    private function out(string $message, bool $newline = true): void
+    {
+        fwrite(STDOUT, $message . ($newline ? PHP_EOL : ''));
+    }
+
+    private function err(string $message): void
+    {
+        fwrite(STDERR, $message . PHP_EOL);
+    }
+
+    private function fail(string $message): int
+    {
+        $this->err("Error: {$message}");
+        return 1;
+    }
+}
+
+$cli = new ChallengeCli();
+exit($cli->run($argv));

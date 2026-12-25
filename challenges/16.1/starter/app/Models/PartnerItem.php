@@ -1,0 +1,14 @@
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class PartnerItem extends Model
+{
+    protected $fillable = [
+        'partner_id',
+        'name',
+        'price',
+    ];
+}
